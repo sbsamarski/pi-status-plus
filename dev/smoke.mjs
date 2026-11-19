@@ -101,12 +101,17 @@ const ctx = {
 			if (factory === undefined) {
 				if (footerActive) console.log("  [setFooter uninstalled → stock footer restored]");
 				else console.log("  [setFooter(undefined) — stock footer already active]");
+				// pi disposes the footer it replaces (setExtensionFooter calls
+				// customFooter.dispose()), so the harness has to as well.
+				if (globalThis.__footerComponent?.dispose) globalThis.__footerComponent.dispose();
+				globalThis.__footerComponent = undefined;
 				footerActive = undefined;
 				return;
 			}
 			console.log("  [setFooter installed]");
 			globalThis.__footerFactory = factory;
 			const component = factory({ requestRender: () => {} }, theme, footerData);
+			globalThis.__footerComponent = component;
 			footerActive = (width) => component.render(width);
 		},
 	},
@@ -359,6 +364,48 @@ console.log(
 	/• \u26a1|• TG/.test(clean(footerActive(220).join(" | "))) ? "PASS" : "FAIL",
 );
 commands.get("status-plus").handler("showIcon on", ctx);
+
+// The reported disappearing status bar. pi-subagents binds extensions onto each
+// child agent session it runs, and pi gives such a session no UI context: the same
+// session_start and session_shutdown arrive with mode "print" and a stub ui. If the
+// bar adopts one of those, its own session is no longer the one it draws from, and
+// the child's shutdown leaves the mounted footer with nothing to read - an invisible
+// status line that never comes back.
+const childCtx = {
+	mode: "print",
+	ui: { theme, notify: () => {}, setStatus: () => {}, setFooter: () => {} },
+	model: { id: "child", contextWindow: 8192, reasoning: false },
+	thinkingLevel: "off",
+	getContextUsage: () => ({ tokens: 100, contextWindow: 8192, percent: 1 }),
+};
+await fire("session_start", {}, childCtx);
+const duringChild = footerActive ? clean(footerActive(220).join(" | ")) : "(no footer)";
+console.log("  during a child agent session:", duringChild);
+console.log(
+	"  the bar ignores a child session's start:",
+	footerActive !== undefined && /\d[\d.]*k\/92\.2k/.test(duringChild) ? "PASS" : "FAIL",
+);
+await fire("session_shutdown", { reason: "quit" }, childCtx);
+const afterChild = footerActive ? clean(footerActive(220).join(" | ")) : "(no footer)";
+console.log(
+	"  the bar survives a child session's shutdown:",
+	footerActive !== undefined && /\d[\d.]*k\/92\.2k/.test(afterChild) ? "PASS" : "FAIL",
+);
+
+// The self-healing path: pi clears an extension footer when it resets extension UI
+// (a session switch, a reload) and nothing re-installs it. Simulate that removal and
+// check the extension notices and puts the bar back on its own.
+engineState.state = "generating";
+engineState.tok_s = 44;
+await new Promise((resolve) => setTimeout(resolve, 1500)); // a frame has been requested
+ctx.ui.setFooter(undefined); // what pi's resetExtensionUI() does
+globalThis.__removedFooter = footerActive;
+footerActive = undefined;
+await new Promise((resolve) => setTimeout(resolve, 2500)); // the extension should notice
+console.log(
+	"  a footer pi removed is put back:",
+	footerActive !== undefined && clean(footerActive(220).join(" | ")).length > 20 ? "PASS" : "FAIL",
+);
 
 fakeEngine.close();
 commands.get("status-plus").handler("engineUrl off", ctx);

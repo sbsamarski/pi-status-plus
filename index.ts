@@ -87,6 +87,14 @@ const probe = new EngineProbe();
 let settings: StatusPlusSettings = { ...DEFAULTS };
 let footerDataRef: ReadonlyFooterDataProvider | undefined;
 let activeCtx: ExtensionContext | undefined;
+/** The last frame the footer drew, used when a draw finds nothing to read. */
+let lastFrame: string[] = [];
+/** When our footer was last asked to draw - how we notice it is no longer mounted. */
+let footerRenderedAt = 0;
+/** When we last asked pi for a frame; a request that never drew means the bar is gone. */
+let frameRequestedAt = 0;
+/** How long a requested frame may go undrawn before the footer is re-installed. */
+const FOOTER_REASSURE_MS = 700;
 let footerInstalled = false;
 let autoCompactEnabled = true;
 ;/** Last non-zero window TG, kept only for the tgMode "window" decay case. */
@@ -552,9 +560,21 @@ function installFooter(ctx: ExtensionContext): void {
 			const unsub = footerData.onBranchChange(() => tui.requestRender());
 			const component: Component & { dispose?(): void } = {
 				render(width: number): string[] {
+					footerRenderedAt = Date.now();
 					const current = activeCtx;
-					if (!current) return [];
-					return buildLines(current, width, theme);
+					// A footer that returns no lines is an invisible status bar, and nothing
+					// in pi ever puts it back. So the last frame we managed to draw is the
+					// fallback: stale numbers on the bar beat a bar that is gone.
+					if (!current) return lastFrame;
+					try {
+						const lines = buildLines(current, width, theme);
+						if (lines.length > 0) lastFrame = lines;
+						return lines.length > 0 ? lines : lastFrame;
+					} catch {
+						// A context that has outlived its session throws when read. The bar
+						// stays on screen with what it last knew.
+						return lastFrame;
+					}
 				},
 				invalidate(): void {
 					/* stateless: everything is recomputed per render */
@@ -564,6 +584,9 @@ function installFooter(ctx: ExtensionContext): void {
 				unsub();
 				footerDataRef = undefined;
 				tuiRef = undefined;
+				// pi owns this component now. Saying so lets applyLayout() put the footer
+				// back; leaving the flag set hides the bar for the rest of the session.
+				footerInstalled = false;
 			};
 			return component;
 		});
@@ -654,12 +677,17 @@ function startTicker(): void {
 			probe.configure(settings.engineUrl, settings.enginePollMs);
 			probe.start();
 		}
+		// A footer pi dropped (a session switch, another extension's teardown) is never
+		// put back by pi, so check for it here - this is the one timer that always runs.
+		reassureFooter();
 		if (!probe.view(0).busy) return;
 		// The footer needs the TUI, not a session context: a compaction can leave the
 		// session ctx temporarily unset while the engine works, and the bar must keep
 		// moving through that.
-		if (footerInstalled) tuiRef?.requestRender();
-		else if (activeCtx) paint(activeCtx);
+		if (footerInstalled) {
+			frameRequestedAt = Date.now();
+			tuiRef?.requestRender();
+		} else if (activeCtx) paint(activeCtx);
 	}, every);
 	// A timer must never be the reason a process stays alive.
 	(ticker as unknown as { unref?: () => void }).unref?.();
@@ -680,12 +708,47 @@ function ensureWatching(): void {
 	if (ticker === undefined) startTicker();
 }
 
+/**
+ * Put the footer back if pi no longer has it.
+ *
+ * pi clears an extension footer when it resets extension UI (a session switch, a
+ * reload) and any extension can replace it. Nothing re-installs ours, and a footer
+ * that is not mounted simply is not on the screen - which is how a status bar can
+ * disappear while everything in the extension still looks healthy. The tell is a
+ * frame we asked pi to draw and never got: a mounted component is always asked.
+ */
+function reassureFooter(): void {
+	if (settings.layout === "stock" || activeCtx === undefined) return;
+	if (frameRequestedAt === 0 || footerRenderedAt >= frameRequestedAt) return;
+	if (Date.now() - frameRequestedAt < FOOTER_REASSURE_MS) return;
+	frameRequestedAt = 0; // one attempt per requested frame, not one per tick
+	try {
+		if (!footerInstalled) {
+			applyLayout(activeCtx);
+			footerRenderedAt = Date.now();
+			activeCtx.ui.notify("pi-status-plus: the status bar had been removed; it is back.", "warning");
+		} else {
+			// Installed but not drawn: it is mounted somewhere pi is not painting. Ask
+			// for a frame and let the next tick judge again.
+			tuiRef?.requestRender();
+		}
+	} catch {
+		/* the terminal is gone; nothing to restore */
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Event wiring
 // ---------------------------------------------------------------------------
 
 export default function (pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event: SessionStartEvent, ctx: ExtensionContext) => {
+		// Only the session with a terminal owns the bar. An extension that runs child
+		// agent sessions in its own process - pi-subagents does this - binds extensions
+		// onto each child without a UI context, so the same event arrives here with
+		// mode "print" and a stub ui. Adopting it aims the bar at a session that has no
+		// terminal, and that session's shutdown then blanks the bar of the one that does.
+		if (ctx.mode !== "tui") return;
 		settings = loadSettings(getAgentDir());
 		autoCompactEnabled = readAutoCompact(ctx);
 		activeCtx = ctx;
@@ -699,7 +762,9 @@ export default function (pi: ExtensionAPI): void {
 		updateStatusLine(ctx, true);
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async (_event: unknown, ctx: ExtensionContext) => {
+		// A child agent session ending is not this session ending; see session_start.
+		if (ctx.mode !== "tui") return;
 		stopTicker();
 		probe.stop();
 		try {

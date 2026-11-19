@@ -246,6 +246,23 @@ with `estimate` a response's `N tok` is the extension's count of what reached pi
 little lower than the server's own figure when a server counts tokens that a stream does not deliver one
 by one (a speculative-decoding engine, for instance, counts accepted draft tokens).
 
+**Only the session with a terminal owns the bar.** An extension that runs child
+agent sessions in its own process — `pi-subagents` does this — binds every extension
+onto each child, and pi gives such a child no UI context. The same `session_start`
+and `session_shutdown` therefore arrive with `mode: "print"` and a stub `ui`. Events
+that are not from a `tui` session are ignored: adopting one aims the bar at a session
+with no terminal, and the child's shutdown then leaves the mounted footer of the real
+session with nothing to read, which is a status bar that disappears and never comes
+back.
+
+**The bar cannot go blank, and it comes back if it is removed.** A draw that finds
+nothing to read repeats the last frame it managed instead of returning no lines, and
+a context torn down mid-draw is caught for the same reason. Separately, the repaint
+timer watches for a frame it asked pi to draw and never got — a mounted component is
+always asked — and re-installs the footer, because pi clears an extension footer when
+it resets extension UI (a session switch, a reload) and nothing puts it back. When
+that happens you get one warning saying so.
+
 ## Where the numbers come from
 
 Two sources, and the bar always tells you which one it used.
