@@ -226,6 +226,9 @@ const engineState = { state: "generating", tok_s: 44, prefill: 0, generated: 900
 // What /slots says about the current prompt. `done` equal to `total` is what a
 // warm session looks like: the cached prefix already counts as read.
 const slotReport = { total: 1200, done: 900 };
+// When true the server answers /slots in llama.cpp's shape, whose field names are
+// different from basalt's for the same facts.
+let slotsInLlamaCppShape = false;
 const fakeEngine = http.createServer((req, res) => {
 	if (req.url === "/health") {
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -233,8 +236,18 @@ const fakeEngine = http.createServer((req, res) => {
 		return;
 	}
 	if (req.url === "/slots") {
-		// Prefill progress, which /metrics does not carry: tokens read of prompt total.
 		res.writeHead(200, { "Content-Type": "application/json" });
+		if (slotsInLlamaCppShape) {
+			// llama.cpp: total prompt, the cached part, what it processed, and the
+			// written-token count inside next_token. No state field at all.
+			res.end(JSON.stringify([{
+				id: 0, is_processing: true, n_ctx: 250112,
+				n_prompt_tokens: 200400, n_prompt_tokens_cache: 0, n_prompt_tokens_processed: 60200,
+				next_token: [{ has_next_token: true, n_decoded: 0 }],
+			}]));
+			return;
+		}
+		// Prefill progress, which /metrics does not carry: tokens read of prompt total.
 		res.end(JSON.stringify([{ id: 0, is_processing: true, state: "decoding", prompt_tokens: slotReport.total, prefill_done: slotReport.done, generated: 500, tok_s: 46 }]));
 		return;
 	}
@@ -261,9 +274,13 @@ const fakeEngine = http.createServer((req, res) => {
 	res.end();
 });
 await new Promise((resolve) => fakeEngine.listen(0, "127.0.0.1", resolve));
-commands.get("status-plus").handler(`engineUrl http://127.0.0.1:${fakeEngine.address().port}`, ctx);
+const enginePort = fakeEngine.address().port;
+commands.get("status-plus").handler(`engineUrl http://127.0.0.1:${enginePort}`, ctx);
 commands.get("status-plus").handler("enginePollMs 100", ctx);
 commands.get("status-plus").handler("showPp on", ctx);
+// The model has to point at the engine for its numbers to be used; this is the
+// local model case (see the cloud case further down).
+ctx.model.baseUrl = `http://127.0.0.1:${enginePort}/v1`;
 await new Promise((resolve) => setTimeout(resolve, 1200));
 const decodeRaw = footerActive(160).join(" | ");
 console.log("  decoding, pi idle:", clean(decodeRaw));
@@ -298,6 +315,36 @@ console.log(
 		? "PASS"
 		: "FAIL",
 );
+
+// A model served by a different host must never show this engine's numbers: a cloud
+// turn has nothing to do with the local server, and the old code showed its rate.
+const localBaseUrl = ctx.model.baseUrl;
+ctx.model.baseUrl = "https://openrouter.ai/api/v1";
+engineState.state = "generating";
+engineState.tok_s = 44;
+await new Promise((resolve) => setTimeout(resolve, 700));
+const cloudLine = clean(footerActive(200).join(" | "));
+console.log("  cloud model, engine busy:", cloudLine);
+console.log(
+	"  a cloud model ignores the engine's rates:",
+	!/TG 4[0-9]/.test(cloudLine) && !/PP 4[0-9][0-9]/.test(cloudLine) ? "PASS" : `FAIL: ${cloudLine}`,
+);
+ctx.model.baseUrl = localBaseUrl;
+
+// The same facts in llama.cpp's field names must produce the same bar: that server
+// names them n_prompt_tokens / n_prompt_tokens_processed / next_token[].n_decoded.
+slotsInLlamaCppShape = true;
+engineState.state = "reading";
+await new Promise((resolve) => setTimeout(resolve, 900));
+const llamaLine = clean(footerActive(200).join(" | "));
+console.log("  llama.cpp slot shape:", llamaLine);
+console.log(
+	"  llama.cpp progress is read too:",
+	/60\.2k\/200\.4k, 30\.0%/.test(llamaLine) ? "PASS" : `FAIL: ${llamaLine}`,
+);
+slotsInLlamaCppShape = false;
+engineState.state = "reading";
+await new Promise((resolve) => setTimeout(resolve, 700));
 
 // The context item is always the conversation - current size of the whole window -
 // even here, and the engine's read progress rides with the PP rate.
@@ -391,6 +438,20 @@ console.log(
 	"  the bar survives a child session's shutdown:",
 	footerActive !== undefined && /\d[\d.]*k\/92\.2k/.test(afterChild) ? "PASS" : "FAIL",
 );
+
+// A frame that throws must still leave a line on the screen: a footer that renders
+// no rows is a status bar that is not there, and nothing in pi puts it back.
+const realUsage = ctx.getContextUsage;
+ctx.getContextUsage = () => { throw new Error("session gone"); };
+await new Promise((resolve) => setTimeout(resolve, 300));
+const threwLine = footerActive ? footerActive(200) : [];
+console.log("  a frame that throws:", JSON.stringify(threwLine));
+console.log(
+	"  a throwing frame still draws a line:",
+	Array.isArray(threwLine) && threwLine.length > 0 && (threwLine[0] ?? "").length > 0 ? "PASS" : "FAIL",
+);
+ctx.getContextUsage = realUsage;
+await new Promise((resolve) => setTimeout(resolve, 400));
 
 // The self-healing path: pi clears an extension footer when it resets extension UI
 // (a session switch, a reload) and nothing re-installs it. Simulate that removal and

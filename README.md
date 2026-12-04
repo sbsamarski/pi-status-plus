@@ -78,6 +78,23 @@ The count has no total beside it on purpose. A prefill always knows how many tok
 
 **No bullet in front of the bolts.** Each speed already leads with an icon, so the bar puts a plain space between the context figure and the first speed — an icon and a bullet in front of the same word is one separator too many. Turn `showIcon` off and the bullet comes back, because then something has to divide the two groups.
 
+**The engine's numbers are used only for models that the engine serves.** The rates come from the
+server this extension polls, so a model pointed somewhere else - an OpenRouter model, say - must not
+show them: its request never reaches that server, and an earlier local request's figures would be
+presented as this turn's. The model knows where it points, so the bar compares its base URL host and
+port with `engineUrl`; a different endpoint means pi's own timing, and nothing else. When a server
+cannot be told apart (no base URL), the old behaviour is kept.
+
+**Two servers, two sets of names.** basalt reports prompt progress as `prefill_done` of
+`prompt_tokens`; llama.cpp reports `n_prompt_tokens_processed` plus `n_prompt_tokens_cache` of
+`n_prompt_tokens`, and puts the written-token count in `next_token[0].n_decoded`. Both are read, so
+the progress and the count work with either server. llama.cpp needs `--metrics` for `/metrics`, which
+is why the rates themselves fall back to pi's timing there.
+
+**A frame that throws still draws a line.** A footer that renders no rows is a status bar that is not
+there, and pi never puts one back. If a draw fails, the bar repeats the last frame it managed; if
+there is none, it draws the model and its window instead of nothing.
+
 **White means "now", grey means "the average it left behind".** Each rate is white while that activity is
 happening, and stays on the bar in grey (the same colour as the token totals at the start of the line)
 when it stops — so your decode speed does not disappear when the answer finishes, and your prefill speed

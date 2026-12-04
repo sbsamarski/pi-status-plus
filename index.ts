@@ -279,9 +279,41 @@ function keepRates(s: SpeedSnapshot): SpeedSnapshot {
  * /status-plus engine says which one is in use; showSpeedSource puts the word on
  * the bar for those who want it there.
  */
+/**
+ * Is the model in use served by the engine this extension polls?
+ *
+ * The engine's numbers describe what that server is doing. A cloud model's request
+ * never touches it, so its rates would be somebody else's activity, or a stale record
+ * of an earlier local request - and that is exactly how a cloud turn ended up showing
+ * a local decode rate. The model knows where it points, so ask it: the same host and
+ * port as the engine means the engine is the one answering.
+ */
+function modelServedByEngine(): boolean {
+	const base = (activeCtx?.model as { baseUrl?: string } | undefined)?.baseUrl;
+	if (typeof base !== "string" || base === "") return true; // cannot tell: keep the old behaviour
+	if (settings.engineUrl === "") return false;
+	try {
+		const model = new URL(base);
+		const engine = new URL(settings.engineUrl);
+		const port = (url: URL) => url.port !== "" ? url.port : url.protocol === "https:" ? "443" : "80";
+		return model.hostname === engine.hostname && port(model) === port(engine);
+	} catch {
+		return true; // an unparsable URL is not a reason to go dark
+	}
+}
+
 function engineSnapshot(): SpeedSnapshot {
 	const measured = measuredSnapshot();
 	if (settings.speedSource !== "engine" || settings.engineUrl === "") return keepRates(measured);
+	// A model that is not served by the engine gets pi's own timing and nothing else.
+	// The kept last-known rates are reset here on purpose: they may hold the engine's
+	// numbers from an earlier local turn, and holding those over a cloud turn is the
+	// same mistake in a different place.
+	if (!modelServedByEngine()) {
+		lastSpeeds.tg = measured.tg;
+		lastSpeeds.pp = measured.pp;
+		return measured;
+	}
 	// tgWindowMs applies to the engine's numbers too: an engine's instantaneous
 	// rate is not an average, and the setting promises an average.
 	const view = probe.view(settings.tgWindowMs);
@@ -549,6 +581,23 @@ function truncate(text: string, width: number): string {
 // Footer install
 // ---------------------------------------------------------------------------
 
+/**
+ * The smallest honest bar: the model and its window, nothing that can fail.
+ *
+ * Only reached when a full frame could not be built at all. An empty line is not a
+ * safe default - a footer that renders no rows is a status bar that is not there.
+ */
+function fallbackLine(ctx: ExtensionContext | undefined, width: number): string {
+	try {
+		const model = ctx?.model?.id ?? "pi";
+		const window = (ctx?.model as { contextWindow?: number } | undefined)?.contextWindow;
+		const tail = typeof window === "number" && window > 0 ? ` · ${formatTokens(window)} ctx` : "";
+		return truncateToWidth(`${model}${tail}`, width);
+	} catch {
+		return truncateToWidth("pi-status-plus", width);
+	}
+}
+
 function installFooter(ctx: ExtensionContext): void {
 	if (ctx.mode !== "tui" || settings.layout === "stock") {
 		return;
@@ -565,15 +614,16 @@ function installFooter(ctx: ExtensionContext): void {
 					// A footer that returns no lines is an invisible status bar, and nothing
 					// in pi ever puts it back. So the last frame we managed to draw is the
 					// fallback: stale numbers on the bar beat a bar that is gone.
-					if (!current) return lastFrame;
+					if (!current) return lastFrame.length > 0 ? lastFrame : [fallbackLine(current, width)];
 					try {
 						const lines = buildLines(current, width, theme);
 						if (lines.length > 0) lastFrame = lines;
-						return lines.length > 0 ? lines : lastFrame;
+						return lines.length > 0 ? lines : lastFrame.length > 0 ? lastFrame : [fallbackLine(current, width)];
 					} catch {
-						// A context that has outlived its session throws when read. The bar
-						// stays on screen with what it last knew.
-						return lastFrame;
+						// A context that has outlived its session throws when read, and a frame
+						// that throws draws nothing - an invisible bar. What it last knew is
+						// better, and a bare line is better than no line at all.
+						return lastFrame.length > 0 ? lastFrame : [fallbackLine(current, width)];
 					}
 				},
 				invalidate(): void {

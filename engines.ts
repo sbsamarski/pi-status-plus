@@ -119,6 +119,18 @@ export interface EngineView {
 	note: string;
 }
 
+/** Tokens written so far, in llama.cpp's shape: next_token[0].n_decoded. */
+function decodedTokens(slot: Record<string, unknown>): number {
+	const next = slot.next_token;
+	if (!Array.isArray(next)) return 0;
+	for (const entry of next) {
+		if (typeof entry !== "object" || entry === null) continue;
+		const decoded = num((entry as Record<string, unknown>).n_decoded);
+		if (decoded !== undefined) return decoded;
+	}
+	return 0;
+}
+
 /**
  * Should the finished request's averages still win over the engine's live rates?
  *
@@ -677,15 +689,22 @@ export class EngineProbe {
 		let slotState = "";
 		for (const entry of parsed) {
 			const slot = entry as Record<string, unknown>;
-			// The slot's own count of tokens written so far - basalt's log line for a
-			// working slot reads "s1 tg=6171/48000", where 6171 is this figure.
-			const generated = num(slot.generated) ?? 0;
+			// Two servers, two sets of names for the same facts. basalt reports
+			// prompt_tokens / prefill_done / reused / generated; llama.cpp reports
+			// n_prompt_tokens / n_prompt_tokens_processed / n_prompt_tokens_cache and
+			// puts the written-token count in next_token[0].n_decoded. Reading both is
+			// why the bar works with either server instead of only with one.
+			const generated = num(slot.generated) ?? decodedTokens(slot);
 			if (generated > genDone) genDone = generated;
-			const promptTokens = num(slot.prompt_tokens) ?? 0;
+			const promptTokens = num(slot.prompt_tokens) ?? num(slot.n_prompt_tokens) ?? 0;
 			if (promptTokens > total) {
 				total = promptTokens;
-				done = num(slot.prefill_done) ?? 0;
-				cached = num(slot.reused) ?? 0;
+				const cacheTokens = num(slot.reused) ?? num(slot.n_prompt_tokens_cache) ?? 0;
+				cached = cacheTokens;
+				// llama.cpp does not publish "read so far": it publishes what came from
+				// the cache plus what it actually processed, and those two add up to the
+				// same position in the prompt.
+				done = num(slot.prefill_done) ?? cacheTokens + (num(slot.n_prompt_tokens_processed) ?? 0);
 			}
 			if (slot.is_processing === true) working = true;
 			if (typeof slot.state === "string" && slot.state.toLowerCase() !== "idle") working = true;
@@ -710,8 +729,9 @@ export class EngineProbe {
 		this.lastBusyAt = Date.now();
 		if (this.busyMs === 0) this.busyMs = this.lastBusyAt;
 		// A slot named "prefill"/"reading" is reading the prompt even if the live
-		// block called this second something else.
-		if (/^prefill|^read|^prompt/.test(slotState)) {
+		// block called this second something else. llama.cpp names no state at all,
+		// so a working slot that has written no token yet is reading the prompt.
+		if (/^prefill|^read|^prompt/.test(slotState) || (slotState === "" && genDone === 0)) {
 			this.prefillingNow = true;
 			this.liveTg = 0;
 		}
