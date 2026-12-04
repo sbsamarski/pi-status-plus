@@ -88,8 +88,13 @@ cannot be told apart (no base URL), the old behaviour is kept.
 **Two servers, two sets of names.** basalt reports prompt progress as `prefill_done` of
 `prompt_tokens`; llama.cpp reports `n_prompt_tokens_processed` plus `n_prompt_tokens_cache` of
 `n_prompt_tokens`, and puts the written-token count in `next_token[0].n_decoded`. Both are read, so
-the progress and the count work with either server. llama.cpp needs `--metrics` for `/metrics`, which
-is why the rates themselves fall back to pi's timing there.
+the progress and the count work with either server.
+
+**Rates need no `--metrics`.** A server that does not export metrics — llama.cpp only does with
+`--metrics` — still moves its slot counters, so the bar reads the rates from how fast those counters
+move between polls. The delta is only trusted inside one prompt of one request: a counter that goes
+backwards, or a different prompt size, starts the series over instead of producing an impossible
+figure.
 
 **A frame that throws still draws a line.** A footer that renders no rows is a status bar that is not
 there, and pi never puts one back. If a draw fails, the bar repeats the last frame it managed; if

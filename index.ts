@@ -91,6 +91,8 @@ let activeCtx: ExtensionContext | undefined;
 let lastFrame: string[] = [];
 /** When our footer was last asked to draw - how we notice it is no longer mounted. */
 let footerRenderedAt = 0;
+/** Why the last full frame failed, so a draw that had to fall back can be explained. */
+let lastFrameError: string | undefined;
 /** When we last asked pi for a frame; a request that never drew means the bar is gone. */
 let frameRequestedAt = 0;
 /** How long a requested frame may go undrawn before the footer is re-installed. */
@@ -338,6 +340,8 @@ function engineSnapshot(): SpeedSnapshot {
 		// prefill, so averaging across them would print a wrong number.
 		const finished = fin && fin.tg > 0 ? fin : null;
 		return keepRates({
+			// The last decode average stays on the bar, dimmed, while a new prompt is read:
+			// that is the rule the bar follows for a rate that is not happening this second.
 			tg: view.liveTg > 0 ? view.liveTg : (finished ? finished.tg : 0),
 			pp: view.livePp > 0 ? view.livePp : (finished && finished.pp > 0 ? finished.pp : ours ? measured.pp : 0),
 			// The token/time pair and TTFT describe pi's message. When the engine is
@@ -410,6 +414,9 @@ function engineReadout(): string {
 			: "NOT polling the engine (turn speedSource on / check engineUrl)",
 	);
 	if (v.state) parts.push(`engine says: ${v.state}`);
+	// A draw that had to fall back is the one case where the bar is not telling the
+	// whole story; say why here rather than leaving it to guesswork.
+	if (lastFrameError !== undefined) parts.push(`last full frame failed: ${lastFrameError}`);
 	if (v.prefillTotal > 0) {
 		const done = Math.min(v.prefillDone, v.prefillTotal);
 		parts.push(`prompt read ${formatTokens(done)}/${formatTokens(v.prefillTotal)}, ${((done / v.prefillTotal) * 100).toFixed(1)}%`);
@@ -582,10 +589,27 @@ function truncate(text: string, width: number): string {
 // ---------------------------------------------------------------------------
 
 /**
+ * The bar without its speed segment: the numbers that describe the conversation.
+ *
+ * Used when a full frame throws. Whatever failed is most likely in the speed path,
+ * and losing the whole line for it is the wrong trade - the context figure and the
+ * token totals are the part that was there before the rates were.
+ */
+function buildStatsOnlyLine(ctx: ExtensionContext, width: number, theme: FooterFrameData["theme"]): string {
+	const safeWidth = Math.max(width, MIN_WIDTH);
+	const data = buildFrame(ctx, safeWidth, theme, true);
+	const parts = buildStatsParts(data);
+	const modelId = ctx.model?.id ?? "no-model";
+	const modelPart = settings.modelDisplay === "filename" ? modelFileName(modelId) : modelId;
+	const thinking = ctx.model?.reasoning ? (ctx.thinkingLevel ?? "thinking off") : undefined;
+	return truncate(assembleLine(composeStatsLine(theme, parts), joinBullet([modelPart, thinking]), safeWidth), safeWidth);
+}
+
+/**
  * The smallest honest bar: the model and its window, nothing that can fail.
  *
- * Only reached when a full frame could not be built at all. An empty line is not a
- * safe default - a footer that renders no rows is a status bar that is not there.
+ * Only reached when even the stats-only line could not be built. An empty line is not
+ * a safe default - a footer that renders no rows is a status bar that is not there.
  */
 function fallbackLine(ctx: ExtensionContext | undefined, width: number): string {
 	try {
@@ -619,10 +643,21 @@ function installFooter(ctx: ExtensionContext): void {
 						const lines = buildLines(current, width, theme);
 						if (lines.length > 0) lastFrame = lines;
 						return lines.length > 0 ? lines : lastFrame.length > 0 ? lastFrame : [fallbackLine(current, width)];
-					} catch {
+					} catch (error) {
 						// A context that has outlived its session throws when read, and a frame
-						// that throws draws nothing - an invisible bar. What it last knew is
-						// better, and a bare line is better than no line at all.
+						// that throws draws nothing - an invisible bar. Try the numbers without
+						// the rates first, then what the bar last knew, then a bare line: each
+						// step loses a little and none of them loses the bar.
+						lastFrameError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+						try {
+							const statsOnly = [buildStatsOnlyLine(current, width, theme)];
+							if (statsOnly[0] !== "") {
+								lastFrame = statsOnly;
+								return statsOnly;
+							}
+						} catch {
+							/* fall through to the remembered frame */
+						}
 						return lastFrame.length > 0 ? lastFrame : [fallbackLine(current, width)];
 					}
 				},

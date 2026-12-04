@@ -229,6 +229,11 @@ const slotReport = { total: 1200, done: 900 };
 // When true the server answers /slots in llama.cpp's shape, whose field names are
 // different from basalt's for the same facts.
 let slotsInLlamaCppShape = false;
+// When true the slot counters advance on every poll, which is what a working server
+// does; the rate has to come from how fast they move.
+let slotsAdvance = false;
+let llamaProcessed = 60200;
+let llamaDecoded = 0;
 const fakeEngine = http.createServer((req, res) => {
 	if (req.url === "/health") {
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -240,10 +245,14 @@ const fakeEngine = http.createServer((req, res) => {
 		if (slotsInLlamaCppShape) {
 			// llama.cpp: total prompt, the cached part, what it processed, and the
 			// written-token count inside next_token. No state field at all.
+			if (slotsAdvance) {
+				if (engineState.state === "reading") llamaProcessed = Math.min(llamaProcessed + 40, 200400);
+				else llamaDecoded += 6;
+			}
 			res.end(JSON.stringify([{
 				id: 0, is_processing: true, n_ctx: 250112,
-				n_prompt_tokens: 200400, n_prompt_tokens_cache: 0, n_prompt_tokens_processed: 60200,
-				next_token: [{ has_next_token: true, n_decoded: 0 }],
+				n_prompt_tokens: 200400, n_prompt_tokens_cache: 0, n_prompt_tokens_processed: llamaProcessed,
+				next_token: [{ has_next_token: true, n_decoded: llamaDecoded }],
 			}]));
 			return;
 		}
@@ -252,6 +261,13 @@ const fakeEngine = http.createServer((req, res) => {
 		return;
 	}
 	if (req.url === "/metrics") {
+		if (slotsInLlamaCppShape) {
+			// llama.cpp answers 501 unless it was started with --metrics. That is the
+			// normal case, and the rates have to work anyway.
+			res.writeHead(501);
+			res.end("metrics disabled");
+			return;
+		}
 		engineState.generated += 5; // steady decode, so the average can be checked
 		res.writeHead(200, { "Content-Type": "application/json" });
 		res.end(
@@ -342,6 +358,26 @@ console.log(
 	"  llama.cpp progress is read too:",
 	/60\.2k\/200\.4k, 30\.0%/.test(llamaLine) ? "PASS" : `FAIL: ${llamaLine}`,
 );
+// The same server, but with /metrics disabled (501) and counters that advance: the
+// rate has to come from the slot counters alone. This is llama.cpp's normal setup.
+slotsAdvance = true;
+engineState.state = "reading";
+await new Promise((resolve) => setTimeout(resolve, 900));
+const llamaPpLine = clean(footerActive(200).join(" | "));
+console.log("  llama.cpp without --metrics, reading:", llamaPpLine);
+console.log(
+	"  a prefill rate from the slot counters:",
+	/PP \d+ t\/s/.test(llamaPpLine) ? "PASS" : `FAIL: ${llamaPpLine}`,
+);
+engineState.state = "generating";
+await new Promise((resolve) => setTimeout(resolve, 900));
+const llamaTgLine = clean(footerActive(200).join(" | "));
+console.log("  llama.cpp without --metrics, writing:", llamaTgLine);
+console.log(
+	"  a decode rate from the slot counters:",
+	/TG \d+\.\d t\/s/.test(llamaTgLine) ? "PASS" : `FAIL: ${llamaTgLine}`,
+);
+slotsAdvance = false;
 slotsInLlamaCppShape = false;
 engineState.state = "reading";
 await new Promise((resolve) => setTimeout(resolve, 700));

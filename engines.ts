@@ -206,6 +206,8 @@ export class EngineProbe {
 	private prefillDone = 0;
 	/** Tokens generated in the current activity, from the slot's own counter. */
 	private decodeDone = 0;
+	/** Last /slots reading, for rates from counter deltas (llama.cpp has no /metrics). */
+	private slotSample: { t: number; processed: number; decoded: number; total: number } | undefined;
 	private prefillTotal = 0;
 	private prefillCached = 0;
 	private lastPrefillTokens = 0;
@@ -724,6 +726,35 @@ export class EngineProbe {
 			this.prefillTotal = 0;
 		}
 		this.decodeDone = working ? genDone : 0;
+		// Rates from the slot's own counters. A server without /metrics (llama.cpp
+		// needs --metrics for it) still moves these numbers, so the speed can be read
+		// from how fast they move - which is the difference between a bar that works
+		// on any server and one that only works on a server that exports metrics.
+		const fresh = Math.max(0, done - cached);
+		const now = Date.now();
+		// A counter that went backwards is a new request, a restarted server, or a
+		// different server on the same port, and so is a different prompt size. The delta
+		// against the old baseline would be nonsense either way - a change of server was
+		// read as 200k tokens a second - so the series starts over.
+		if (this.slotSample !== undefined && (fresh < this.slotSample.processed || total !== this.slotSample.total)) {
+			this.slotSample = undefined;
+		}
+		if (working && this.slotSample !== undefined) {
+			const dt = (now - this.slotSample.t) / 1000;
+			if (dt >= 0.05) {
+				const read = fresh - this.slotSample.processed;
+				const wrote = genDone - this.slotSample.decoded;
+				if (read > 0) {
+					this.livePp = read / dt;
+					this.prefillingNow = true;
+					this.liveTg = 0;
+				} else if (wrote > 0) {
+					this.liveTg = wrote / dt;
+					this.prefillingNow = false;
+				}
+			}
+		}
+		this.slotSample = working ? { t: now, processed: fresh, decoded: genDone, total } : undefined;
 		if (!working) return;
 		this.idleSince = 0;
 		this.lastBusyAt = Date.now();
