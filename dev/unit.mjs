@@ -267,6 +267,64 @@ function llamaCppEngine(prompt = 4000, batch = 200, batchMs = 350) {
   server.close();
 }
 
+// --- several slots on one server: the bar shows the sum ---------------------
+// A server with --parallel N does N whole reads and N generations at once. The engine's own
+// aggregate numbers cannot express that: llama.cpp's metrics counters add the tokens of every
+// slot AND every slot's busy seconds, so their ratio is one slot's speed however many slots run.
+// The figure that says whether the machine is busy has to be the sum of the slots, so that is what
+// the bar shows while more than one slot works - and one slot alone must keep the old, exact basis.
+function twoSlotEngine(size = 1200, batch = 200, batchMs = 350, lag = 300) {
+  const t0 = Date.now();
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') { res.writeHead(200); res.end(JSON.stringify({ status: 'ok' })); return; }
+    if (req.url === '/metrics') { res.writeHead(501); res.end('metrics disabled'); return; }
+    if (req.url === '/slots') {
+      const e = Date.now() - t0;
+      // Slot 1 starts lag ms behind slot 0, as a second agent arriving later would.
+      const slot = (id, offset) => {
+        const local = Math.max(0, e - offset);
+        const read = Math.min(size, Math.floor(local / batchMs) * batch);
+        const decoding = read >= size;
+        return {
+          id, is_processing: true, n_ctx: 125056,
+          n_prompt_tokens: size, n_prompt_tokens_cache: 0, n_prompt_tokens_processed: read,
+          next_token: [{ has_next_token: true, n_decoded: decoding ? Math.floor((local - (size / batch) * batchMs) / 20) : 0 }],
+        };
+      };
+      // An idle slot that still reports the counters of the task it last finished: llama.cpp
+      // answers this way, and counting it would add work that is not happening.
+      const idle = { id: 9, is_processing: false, n_ctx: 125056, n_prompt_tokens: 99999, n_prompt_tokens_cache: 0, n_prompt_tokens_processed: 40000, next_token: [{ has_next_token: false, n_decoded: 5000 }] };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([slot(0, 0), slot(1, lag), idle]));
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+{
+  const one = (1000 / 350) * 200; // 571.4 t/s per slot
+  const { server, port } = await twoSlotEngine();
+  const p = new enginesMod.EngineProbe();
+  p.configure(`http://127.0.0.1:${port}`, 60);
+  p.start();
+  // Both slots read until the first one finishes (lag 0 for slot 0, 300 ms for slot 1).
+  await sleep(1500);
+  const both = p.view(3000);
+  console.log(`two slots reading: PP ${both.livePp.toFixed(0)} t/s (true ${Math.round(one * 2)}), basis: ${both.ppBasis}`);
+  console.log('  the sum of the two slots, not one:', Math.abs(both.livePp - one * 2) / (one * 2) < 0.25);
+  console.log('  the idle slot is not counted in the progress pair:',
+    both.prefillTotal <= 2 * 1200 + 1);
+  // Both decoding: 1 token per 20 ms each, so 100 t/s together.
+  await sleep(1600);
+  const dec = p.view(3000);
+  console.log(`two slots writing: TG ${dec.liveTg.toFixed(1)} t/s (true ~100), written ${dec.genDone} tok`);
+  console.log('  decode is the sum too:', dec.liveTg > 60);
+  console.log('  the written count is the sum of both slots:', dec.genDone > 40);
+  p.stop();
+  server.close();
+}
+
 // --- the frozen-versus-live decision (the compaction freeze) -----------------
 const T = 1_000_000; // an arbitrary "now" in ms
 const rec = (over) => ({ tg: 40, pp: 300, ttftS: 1, out: 100, promptFresh: 10, genSeconds: 2.5, id: "r_1", startMs: T - 30000, resolvedMs: T, ...over });

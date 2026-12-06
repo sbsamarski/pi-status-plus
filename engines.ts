@@ -113,6 +113,8 @@ export interface EngineView {
 	livePpRaw: number;
 	/** How the prefill speed on the bar was obtained - printed when it is questioned. */
 	ppBasis: string;
+	/** How many slots the engine reported working at the last reading. */
+	busySlots: number;
 	/** The finished request attributed to pi's last assistant message. */
 	final: EngineRequestNumbers | null;
 	/** Which reader is in use: "basalt/strata" or "prometheus" or "none". */
@@ -209,18 +211,23 @@ export class EngineProbe {
 	/** Tokens generated in the current activity, from the slot's own counter. */
 	private decodeDone = 0;
 	/**
-	 * The first sight of this prompt: when it was seen working and how much of it had
-	 * been read then. The prefill speed for a server with no metrics is measured over
-	 * the whole read from this point, never between two polls - see readSlots().
+	 * Per slot, the first sight of its prompt: when it was seen working and how much of it
+	 * had been read then. The prefill speed of a server with no metrics is measured over the
+	 * whole read from this point, never between two polls - see readSlots(). Kept per slot
+	 * because a server with several slots does one whole read per slot, and the bar shows
+	 * their sum: two slots reading at 571 t/s each is 1142 t/s of work, which is the number
+	 * that says whether the machine is busy.
 	 */
-	private ppBase: { t: number; work: number; total: number } | undefined;
+	private ppBase = new Map<string, { t: number; work: number; total: number; pp: number; seen: number }>();
+	/** Per slot, its write counter and instant: decode is the one counter these servers
+	 *  update token by token, so a short delta over it is a genuine short rate. */
+	private slotPrev = new Map<string, { t: number; decoded: number; tg: number }>();
 	/** The counters at the start of this activity, for cumulative rates in the engine's own seconds. */
 	private promBase: { prompt: number; promptSec: number; pred: number; predSec: number } | undefined;
-	/** Prefill speed read from the slot counters; kept separate from the engine's own mean. */
+	/** Prefill speed summed over the busy slots; kept separate from the engine's own mean. */
 	private slotPp = 0;
-	/** Previous slot write counter and its instant: decode is the one counter these servers
-	 *  update token by token, so a short delta over it is a genuine short rate. */
-	private slotPrev: { t: number; decoded: number } | undefined;
+	/** How many slots the last /slots reading found working. */
+	private busySlots = 0;
 	/** Whether the slot counters say this prompt is still being read. */
 	private slotReading = false;
 	private prefillTotal = 0;
@@ -363,13 +370,16 @@ export class EngineProbe {
 			// Three engines, three ways to a prefill speed, and they are not equally good:
 			// an engine's own mean beats a ratio of its counters, which beats our wall clock.
 			ppBasis:
-				this.kind === "json"
-					? "engine's own prefill mean"
-					: this.kind === "prometheus"
-						? "prompt counters over this activity, in the engine's own seconds"
-						: this.slotPp > 0
-							? "slot counters over this read, our wall clock"
-							: "nothing measured yet",
+				this.busySlots > 1
+					? `${this.busySlots} busy slots added up, from their slot counters over this read, our wall clock`
+					: this.kind === "json"
+						? "engine's own prefill mean"
+						: this.kind === "prometheus"
+							? "prompt counters over this activity, in the engine's own seconds"
+							: this.slotPp > 0
+								? "slot counters over this read, our wall clock"
+								: "nothing measured yet",
+			busySlots: this.busySlots,
 			prefillDone: this.prefillDone,
 			prefillTotal: this.prefillTotal,
 			genDone: this.busyMs > 0 ? this.decodeDone : 0,
@@ -397,7 +407,8 @@ export class EngineProbe {
 		if (this.samples.length > 0) this.samples = [];
 		this.lastTokens = null;
 		// The baselines describe one prompt of one request; a new activity starts new ones.
-		this.ppBase = undefined;
+		this.ppBase.clear();
+		this.slotPrev.clear();
 		this.promBase = undefined;
 	}
 
@@ -731,35 +742,57 @@ export class EngineProbe {
 			return;
 		}
 		if (!Array.isArray(parsed)) return;
-		let done = 0;
-		let total = 0;
-		let cached = 0;
-		let genDone = 0;
-		let working = false;
+		/**
+		 * One busy slot, with the two counters the bar needs. Slots are summed, not compared:
+		 * a server running several slots does several whole reads at once, and the figure that
+		 * says whether the machine is busy is their total - two slots reading at 571 t/s each
+		 * is 1142 t/s, which no single slot's number tells you.
+		 */
+		type Busy = { key: string; total: number; cached: number; work: number; wrote: number; state: string };
+		const busy: Busy[] = [];
 		let slotState = "";
-		for (const entry of parsed) {
+		parsed.forEach((entry, index) => {
 			const slot = entry as Record<string, unknown>;
+			const isWorking =
+				slot.is_processing === true ||
+				(typeof slot.state === "string" && slot.state.toLowerCase() !== "idle");
+			// An idle slot is skipped rather than counted. llama.cpp keeps answering with the
+			// prompt and the written-token counters of the task that slot last finished, so an
+			// idle slot's stale numbers would be added to the sum and read as work in progress.
+			if (!isWorking) return;
 			// Two servers, two sets of names for the same facts. basalt reports
 			// prompt_tokens / prefill_done / reused / generated; llama.cpp reports
 			// n_prompt_tokens / n_prompt_tokens_processed / n_prompt_tokens_cache and
 			// puts the written-token count in next_token[0].n_decoded. Reading both is
 			// why the bar works with either server instead of only with one.
-			const generated = num(slot.generated) ?? decodedTokens(slot);
-			if (generated > genDone) genDone = generated;
-			const promptTokens = num(slot.prompt_tokens) ?? num(slot.n_prompt_tokens) ?? 0;
-			if (promptTokens > total) {
-				total = promptTokens;
-				const cacheTokens = num(slot.reused) ?? num(slot.n_prompt_tokens_cache) ?? 0;
-				cached = cacheTokens;
-				// llama.cpp does not publish "read so far": it publishes what came from
-				// the cache plus what it actually processed, and those two add up to the
-				// same position in the prompt.
-				done = num(slot.prefill_done) ?? cacheTokens + (num(slot.n_prompt_tokens_processed) ?? 0);
-			}
-			if (slot.is_processing === true) working = true;
-			if (typeof slot.state === "string" && slot.state.toLowerCase() !== "idle") working = true;
+			const total = num(slot.prompt_tokens) ?? num(slot.n_prompt_tokens) ?? 0;
+			const cached = num(slot.reused) ?? num(slot.n_prompt_tokens_cache) ?? 0;
+			// llama.cpp does not publish "read so far": it publishes what came from the cache
+			// plus what it actually processed, and those two add up to the same position in the
+			// prompt. Its processed counter excludes the cached prefix, so work - the tokens
+			// this prompt actually had to read - is the processed part in both dialects.
+			const done = num(slot.prefill_done) ?? cached + (num(slot.n_prompt_tokens_processed) ?? 0);
+			busy.push({
+				key: String(typeof slot.id === "number" ? slot.id : index),
+				total,
+				cached,
+				work: Math.max(0, done - cached),
+				wrote: num(slot.generated) ?? decodedTokens(slot) ?? 0,
+				state: typeof slot.state === "string" ? slot.state.toLowerCase() : "",
+			});
 			if (typeof slot.state === "string") slotState = slot.state.toLowerCase();
-		}
+		});
+		const working = busy.length > 0;
+		this.busySlots = busy.length;
+		const sum = (pick: (b: Busy) => number) => busy.reduce((acc, b) => acc + pick(b), 0);
+		const total = sum((b) => b.total);
+		const genDone = sum((b) => b.wrote);
+		// Prompt progress across the busy slots: how much of the whole prompt they hold
+		// between them, and how far the reading has got. A slot's own counters give its position
+		// in its prompt (the cached prefix it skipped plus what it processed), so the pair
+		// remains a true fraction when the sums are taken.
+		const cached = sum((b) => b.cached);
+		const done = cached + sum((b) => b.work);
 		if (total > 0) {
 			this.prefillTotal = total;
 			this.prefillDone = Math.max(0, Math.min(done, total));
@@ -778,53 +811,88 @@ export class EngineProbe {
 		// needs --metrics for it) still moves these numbers, so the speed can be read
 		// from how fast they move - which is the difference between a bar that works
 		// on any server and one that only works on a server that exports metrics.
-		const work = Math.max(0, done - cached);
 		const now = Date.now();
-		// A prompt is still being read while its counter has not reached the part of the
-		// prompt this request had to read, and nothing has been written yet. This is the
-		// phase test for a server that names no state, and it is deliberately not decided
-		// by which counter happened to move between two polls: llama.cpp adds a whole
-		// batch to n_prompt_tokens_processed when that batch finishes, so between batches
-		// a poll sees neither counter move and the phase would flicker.
-		const promptLeft = total > 0 ? work < total - cached : genDone === 0;
-		this.slotReading = working && promptLeft;
-		// A counter that went backwards is a new request or a restarted server, and so is a
-		// different prompt size; either would make the delta against the old baseline
-		// nonsense (one server swap was read as 200k tokens a second), so the read starts over.
-		if (this.ppBase !== undefined && (!working || work < this.ppBase.work || total !== this.ppBase.total)) {
-			this.ppBase = undefined;
-		}
-		if (working) {
-			if (this.ppBase === undefined) this.ppBase = { t: now, work, total };
-			const read = work - this.ppBase.work;
-			// Recomputed only when the counter actually moved. Once the prompt is read the
-			// numerator is final, and dividing it by an elapsed time that keeps growing
-			// would show the prefill speed sinking through the whole generation that follows.
-			// The value the bar holds after the read is therefore the average over the read
-			// as of the last poll that saw work - a hair under the truth by at most one poll.
-			if (read > 0) {
-				const elapsed = (now - this.ppBase.t) / 1000;
-				if (elapsed >= 0.05) this.slotPp = read / elapsed;
+		let ppSum = 0;
+		let tgSum = 0;
+		let readingNow = false;
+		const liveKeys = new Set<string>();
+		for (const b of busy) {
+			liveKeys.add(b.key);
+			// A prompt is still being read while this slot's counter has not reached the part of
+			// the prompt it had to read, and it has written nothing yet. This is the phase test
+			// for a server that names no state, and it is deliberately not decided by which
+			// counter happened to move between two polls: llama.cpp adds a whole batch to
+			// n_prompt_tokens_processed when that batch finishes, so between batches a poll sees
+			// neither counter move and the phase would flicker.
+			const promptLeft = b.total > 0 ? b.work < b.total - b.cached : b.wrote === 0;
+			if (promptLeft) readingNow = true;
+			// Read speed, per slot: tokens read since this slot began, over the seconds since we
+			// first saw it working. A counter that went backwards is a new request or a restarted
+			// server, and so is a different prompt size; either would make the delta against the
+			// old baseline nonsense (one server swap was read as 200k tokens a second), so that
+			// slot's read starts over.
+			let base = this.ppBase.get(b.key);
+			if (base !== undefined && (b.work < base.work || b.total !== base.total)) base = undefined;
+			// A slot that is waiting its turn is already "working" as far as the server says, but
+			// has read nothing. Holding the start at the moment we first saw it would divide the
+			// queueing into the read and report the speed far too low, so the start keeps sliding
+			// forward until the slot has read something. Once it has, the start is fixed: sliding
+			// further would measure one batch instead of the read, which is the fluctuation this
+			// whole file exists to avoid.
+			if (base !== undefined && base.pp === 0 && b.work === 0) base = { ...base, t: now, seen: 0 };
+			if (base === undefined) base = { t: now, work: b.work, total: b.total, pp: 0, seen: b.work };
+			// Recomputed only on a poll where this slot's counter moved. Once a prompt is read
+			// its numerator is final, and dividing it by an elapsed time that keeps running makes
+			// the prefill speed sink through the whole generation that follows - measured: 577
+			// t/s at the end of a read, 313 three seconds later, from a server that had stopped
+			// reading. The figure the bar holds is therefore the average over the read as of the
+			// last poll that saw it move: a hair under the truth by at most one poll.
+			if (b.work > base.seen) {
+				const elapsed = (now - base.t) / 1000;
+				if (elapsed >= 0.05) base = { ...base, pp: (b.work - base.work) / elapsed };
 			}
-		} else {
-			this.slotPp = 0;
+			this.ppBase.set(b.key, { ...base, seen: Math.max(base.seen, b.work) });
+			ppSum += base.pp;
+			// Write speed, per slot. A server hands out generated tokens one at a time, so unlike
+			// the prompt counter this one really does move between two polls; the window average
+			// over the sum of these counters is taken by smooth() (see the sample below).
+			let prev = this.slotPrev.get(b.key);
+			if (prev !== undefined && b.wrote < prev.decoded) prev = undefined;
+			let rate = prev?.tg ?? 0;
+			if (prev !== undefined) {
+				const dt = (now - prev.t) / 1000;
+				const wrote = b.wrote - prev.decoded;
+				// A poll in which this slot handed out nothing is not a poll at 0 t/s: a slot
+				// between batches, or one the scheduler left for a moment, keeps the speed it
+				// last showed, or the sum would stutter with the scheduler instead of with the work.
+				if (dt >= 0.05 && wrote > 0) rate = wrote / dt;
+			}
+			tgSum += rate;
+			this.slotPrev.set(b.key, { t: now, decoded: b.wrote, tg: rate });
 		}
-		// Decode is the other half. A server hands out generated tokens one at a time, so
-		// unlike the prompt counter this one really does move between two polls, and the
-		// window average over it is taken from the counter series (see smooth()).
-		if (this.slotPrev !== undefined && (genDone < this.slotPrev.decoded || !working)) this.slotPrev = undefined;
-		if (working && this.slotPrev !== undefined) {
-			const dt = (now - this.slotPrev.t) / 1000;
-			const wrote = genDone - this.slotPrev.decoded;
-			if (dt >= 0.05 && wrote > 0) this.liveTg = (wrote / dt);
-		} else if (!working) {
+		// A slot that has stopped working - or a slot count that changed - must not leave a
+		// remembered rate behind: drop the keys this reading did not see.
+		for (const key of [...this.ppBase.keys()]) if (!liveKeys.has(key)) this.ppBase.delete(key);
+		for (const key of [...this.slotPrev.keys()]) if (!liveKeys.has(key)) this.slotPrev.delete(key);
+		this.slotPp = ppSum;
+		this.slotReading = working && readingNow;
+		if (!working) {
+			this.slotPp = 0;
 			this.liveTg = 0;
 		}
-		this.slotPrev = working ? { t: now, decoded: genDone } : undefined;
-		// A server that publishes a prefill mean (basalt, strata) has the better number and
-		// has already put it in livePp; the slot reading is for the servers that do not.
-		if (this.kind !== "json" && this.slotPp > 0) this.livePp = this.slotPp;
-		if (this.kind !== "json" && working) this.prefillingNow = this.slotReading && genDone === 0;
+		// One busy slot: the engine's own numbers are the better measurement (its mean, or its
+		// own seconds) and the engine path keeps them. Several: those same numbers describe one
+		// slot or an average over slots, and only the slot counters can add the work up, so the
+		// summed slot figures win.
+		const aggregate = busy.length > 1;
+		if ((this.kind !== "json" || aggregate) && ppSum > 0) this.livePp = ppSum;
+		if ((this.kind === "none" || aggregate) && tgSum > 0) this.liveTg = tgSum;
+		// With one slot the two activities cannot overlap, so a written token means the read is
+		// done. With several, one slot can be reading while another answers, and the reading slot
+		// must still have its prefill speed shown in white.
+		if (this.kind !== "json" || aggregate) {
+			this.prefillingNow = working && (aggregate ? this.slotReading : this.slotReading && genDone === 0);
+		}
 		if (!working) return;
 		this.idleSince = 0;
 		this.lastBusyAt = Date.now();
@@ -832,7 +900,7 @@ export class EngineProbe {
 		// A slot named "prefill"/"reading" is reading the prompt even if the live
 		// block called this second something else. llama.cpp names no state at all,
 		// so a working slot that has written no token yet is reading the prompt.
-		if (/^prefill|^read|^prompt/.test(slotState) || (slotState === "" && this.slotReading && genDone === 0)) {
+		if (busy.length < 2 && (/^prefill|^read|^prompt/.test(slotState) || (slotState === "" && this.slotReading && genDone === 0))) {
 			this.prefillingNow = true;
 			this.liveTg = 0;
 		}

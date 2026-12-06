@@ -446,6 +446,7 @@ function engineReadout(): string {
 	);
 	if (v.state) parts.push(`engine says: ${v.state}`);
 	parts.push(`prefill speed from: ${v.ppBasis}`);
+	if (v.busySlots > 1) parts.push(`${v.busySlots} slots busy - the rates are their sum`);
 	// A draw that had to fall back is the one case where the bar is not telling the
 	// whole story; say why here rather than leaving it to guesswork.
 	if (lastFrameError !== undefined) parts.push(`last full frame failed: ${lastFrameError}`);

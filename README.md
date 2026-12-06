@@ -88,6 +88,26 @@ all: 40 tokens over a second and a half of round trip is the network, not a spee
 figure with enough prompt behind it stays on the bar instead. `/status-plus engine` names which of
 the methods above produced the number on screen.
 
+**A server with several slots shows the sum of the slots.** With `--parallel N` the server does N
+whole reads and N generations at once, and the engine's own aggregate numbers cannot express that:
+llama.cpp's metrics counters add the tokens of every slot *and* every slot's busy seconds, so their
+ratio is one slot's speed no matter how many slots run. So while more than one slot is working, the
+bar adds the slots up: two slots reading at 571 t/s each read as `PP 1142 t/s`, and the written-token
+count and the prompt progress pair are sums too. That is the figure that answers the only question
+several slots raise - is the machine busy - and it is deliberate that no attempt is made to show one
+line per agent, which the bar has no room for and you did not ask for.
+
+An **idle slot is not counted**. llama.cpp keeps answering with the counters of the task a slot last
+finished, so an idle slot's stale numbers would be added to the sum and read as work in progress.
+`/status-plus engine` says `2 slots busy - the rates are their sum` when this mode is active, and the
+speed basis names it as well.
+
+One thing to keep straight when you go to several slots: `--parallel N` splits the KV window, so each
+slot holds `n_ctx / N`. The context percentage on the bar and pi's own compaction threshold both
+trust the `contextWindow` you put in `models.json`, so that number must be the **per-slot** one. If it
+keeps the whole-server figure, the bar will look calm at 60 % while the server is about to refuse the
+prompt.
+
 **The engine's numbers are used only for models that the engine serves.** The rates come from the
 server this extension polls, so a model pointed somewhere else - an OpenRouter model, say - must not
 show them: its request never reaches that server, and an earlier local request's figures would be
