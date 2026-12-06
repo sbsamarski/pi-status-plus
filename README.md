@@ -78,6 +78,16 @@ The count has no total beside it on purpose. A prefill always knows how many tok
 
 **No bullet in front of the bolts.** Each speed already leads with an icon, so the bar puts a plain space between the context figure and the first speed — an icon and a bullet in front of the same word is one separator too many. Turn `showIcon` off and the bullet comes back, because then something has to divide the two groups.
 
+**A cloud prefill speed is a lower bound, not a measurement.** For a model the local engine never
+sees, the two things known are how long pi waited for the first token and how many prompt tokens the
+provider reported as new (`usage.input`, which excludes what the provider's cache already held). The
+server keeps its queueing, cache reading and scheduling out of reach — no OpenAI-compatible response
+reports a prefill duration — so the ratio means *"at least this fast"* and can sit a long way under
+the truth when the route was busy. A call that added only a handful of new tokens is not reported at
+all: 40 tokens over a second and a half of round trip is the network, not a speed, and the last
+figure with enough prompt behind it stays on the bar instead. `/status-plus engine` names which of
+the methods above produced the number on screen.
+
 **The engine's numbers are used only for models that the engine serves.** The rates come from the
 server this extension polls, so a model pointed somewhere else - an OpenRouter model, say - must not
 show them: its request never reaches that server, and an earlier local request's figures would be
@@ -90,11 +100,29 @@ cannot be told apart (no base URL), the old behaviour is kept.
 `n_prompt_tokens`, and puts the written-token count in `next_token[0].n_decoded`. Both are read, so
 the progress and the count work with either server.
 
-**Rates need no `--metrics`.** A server that does not export metrics — llama.cpp only does with
-`--metrics` — still moves its slot counters, so the bar reads the rates from how fast those counters
-move between polls. The delta is only trusted inside one prompt of one request: a counter that goes
-backwards, or a different prompt size, starts the series over instead of producing an impossible
-figure.
+**Rates need no `--metrics`** — and each kind of engine is measured its own way, because the kinds
+do not publish the same things.
+
+| what the engine gives | how the prefill speed is obtained |
+|---|---|
+| a prefill mean (basalt, Strata) | the engine's own mean, used as it stands |
+| metrics counters (llama.cpp, ik_llama.cpp started with `--metrics`) | prompt tokens over prompt seconds, both measured since this activity began — divided by the **engine's** seconds, not by our polling interval |
+| slot counters only (the same servers without `--metrics`) | tokens read since this read began, over the seconds since we first saw the slot working |
+| nothing (a model the engine never sees) | pi's own timing, see the next paragraph |
+
+A prefill speed is never a difference between two polls. llama.cpp adds one whole batch to
+`n_prompt_tokens_processed` when that batch finishes (`stats.n_prompt_processed += n_tokens_out` in
+`tools/server/server-context.cpp`) and publishes no timing at all on `/slots`, so one batch against a
+500 ms poll reads as a huge speed in one poll and nothing in the next six: a steady engine was
+shown as 100 to 1500 t/s. Every method in the table is an average of the whole activity, which is
+also the definition the finished number uses. Once the read is over the numerator is final, so the
+figure stops being recomputed — dividing a finished read by a clock that keeps running would show
+the prefill speed sinking through the whole generation that follows.
+
+Decode is the exception in method, not in spirit: a server hands out generated tokens one at a time,
+so the bar averages the engine's own write counter over `tgWindowMs`. Samples from before the first
+token are left out, or a window that straddles the end of a long read reports a decode speed several
+times too low.
 
 **A frame that throws still draws a line.** A footer that renders no rows is a status bar that is not
 there, and pi never puts one back. If a draw fails, the bar repeats the last frame it managed; if

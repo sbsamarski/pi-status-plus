@@ -195,6 +195,78 @@ function finishedEngine() {
   server.close();
 }
 
+// --- prefill speed from a server that only has slot counters ----------------
+// llama.cpp adds one whole batch to n_prompt_tokens_processed when that batch finishes
+// (tools/server/server-context.cpp: stats.n_prompt_processed += n_tokens_out) and exposes
+// no timing on /slots at all. A rate taken between two polls is therefore one batch, not a
+// speed, and with a batch every 350 ms against a poll every 60 ms it reads 3333 t/s in one
+// poll and nothing in the next five - which is the 100-to-1500 fluctuation. The steady
+// figure is what the counter says against the seconds since the read began, so that is what
+// the probe must report: this fake advances in exact batches at a true 571.4 t/s.
+function llamaCppEngine(prompt = 4000, batch = 200, batchMs = 350) {
+  const t0 = Date.now();
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', build_info: 'b1916-a4e5552db' }));
+      return;
+    }
+    if (req.url === '/metrics') { res.writeHead(501); res.end('metrics disabled'); return; } // no --metrics
+    if (req.url === '/slots') {
+      const elapsed = Date.now() - t0;
+      const read = Math.min(prompt, Math.floor(elapsed / batchMs) * batch);
+      const reading = read < prompt;
+      const decoded = reading ? 0 : Math.min(200, Math.floor((elapsed - prompt / batch * batchMs) / 20));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{
+        id: 0, is_processing: true, n_ctx: 250112,
+        n_prompt_tokens: prompt,
+        n_prompt_tokens_cache: 0,
+        n_prompt_tokens_processed: read,
+        next_token: [{ has_next_token: true, n_decoded: decoded }],
+      }]));
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+{
+  const truePp = (1000 / 350) * 200; // 571.4 t/s
+  // 1600 prompt tokens in 8 batches: a 2.8 s read, then decoding at a true 50 t/s.
+  const { server, port } = await llamaCppEngine(1600);
+  const p = new enginesMod.EngineProbe();
+  p.configure(`http://127.0.0.1:${port}`, 60);
+  p.start();
+  const seen = [];
+  let prefillDropped = false;
+  const until = Date.now() + 2600; // stay inside the read
+  while (Date.now() < until) {
+    await sleep(60);
+    const v = p.view(3000);
+    if (v.livePp > 0) seen.push(v.livePp);
+    if (v.livePp > 0 && !v.prefilling) prefillDropped = true;
+  }
+  const lo = Math.min(...seen);
+  const hi = Math.max(...seen);
+  // The first reading of a read spans one batch, so it is allowed to be off; every later
+  // one has enough of the read behind it to be judged against the true rate.
+  const later = seen.slice(1);
+  const allNear = later.length > 3 && later.every((x) => Math.abs(x - truePp) / truePp < 0.2);
+  console.log(`llama.cpp slots, prefill: ${seen.length} readings, ${lo.toFixed(0)}-${hi.toFixed(0)} t/s, true ${truePp.toFixed(0)}`);
+  console.log('  every reading after the first within 20% of the true rate:', allNear);
+  console.log('  spread under 1.3x (a per-poll delta spread over 10x):', hi / lo < 1.3);
+  console.log('  the read is never mistaken for decode:', !prefillDropped);
+  // Decode: tokens arrive one at a time, so the window average tracks the true 50 t/s
+  // once the window is filled with decode (it starts inside the read).
+  await sleep(3400);
+  const dec = p.view(3000);
+  console.log(`llama.cpp slots, decode: TG ${dec.liveTg.toFixed(1)} t/s (true 50), PP held ${dec.livePp.toFixed(0)}:`,
+    Math.abs(dec.liveTg - 50) < 12 && dec.livePp > 0 && !dec.prefilling);
+  p.stop();
+  server.close();
+}
+
 // --- the frozen-versus-live decision (the compaction freeze) -----------------
 const T = 1_000_000; // an arbitrary "now" in ms
 const rec = (over) => ({ tg: 40, pp: 300, ttftS: 1, out: 100, promptFresh: 10, genSeconds: 2.5, id: "r_1", startMs: T - 30000, resolvedMs: T, ...over });

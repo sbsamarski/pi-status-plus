@@ -213,6 +213,29 @@ function computeStats(ctx: ExtensionContext): UsageStats {
 // Speed snapshot for the renderer
 // ---------------------------------------------------------------------------
 
+/**
+ * Below this many new prompt tokens, a cloud ratio describes the network, not a prefill.
+ *
+ * A provider that holds most of a prompt in its cache reports only the new tail, so a turn
+ * that added 40 tokens reports 40: divided by a second and a half of queue and round trip
+ * that is a prefill speed of 26 t/s, while the next turn, which added more, reads 900.
+ * Neither measures anything, and the pair of them is what made the number swing. Such a
+ * sample is dropped and the last figure with enough prompt behind it to mean something
+ * stays on the bar, greyed. This applies only to a model the local engine does not serve:
+ * a small prefill on your own machine, measured over localhost, is a real measurement.
+ */
+const MIN_CLOUD_PP_SAMPLE_TOKENS = 400;
+
+/** The prefill speed of a model the local engine never sees: pi's own watch, filtered. */
+function measuredPrefillSpeed(): number {
+	const pp = engine.ppSpeed();
+	if (pp <= 0) return 0;
+	if (modelServedByEngine()) return pp;
+	const fresh = engine.inputTokens;
+	if (fresh > 0 && fresh < MIN_CLOUD_PP_SAMPLE_TOKENS) return 0;
+	return pp;
+}
+
 function measuredSnapshot(): SpeedSnapshot {
 	// After the stream ends the engine's values are stable and authoritative
 	// (usage reconciled, end time fixed), so always recompute — never reuse a
@@ -223,7 +246,7 @@ function measuredSnapshot(): SpeedSnapshot {
 	const pair = engine.statsPair(settings.tokenSource);
 	const snap: SpeedSnapshot = {
 		tg,
-		pp: engine.ppSpeed(),
+		pp: measuredPrefillSpeed(),
 		ttft: engine.ttftMs() / 1000,
 		statsTokens: pair.tokens,
 		statsSeconds: pair.seconds,
@@ -312,9 +335,17 @@ function engineSnapshot(): SpeedSnapshot {
 	// numbers from an earlier local turn, and holding those over a cloud turn is the
 	// same mistake in a different place.
 	if (!modelServedByEngine()) {
+		// pi's own timing is all there is for a model this engine never sees, and nothing
+		// the engine kept may be carried into it - an old local figure would otherwise be
+		// shown as this turn's.
 		lastSpeeds.tg = measured.tg;
 		lastSpeeds.pp = measured.pp;
-		return measured;
+		const kept = keepRates(measured);
+		// A value that had to be remembered is not happening this second, whatever the
+		// colour of the rest of the line says.
+		if (kept.tgLive && measured.tg === 0) kept.tgLive = false;
+		if (kept.ppLive && measured.pp === 0) kept.ppLive = false;
+		return kept;
 	}
 	// tgWindowMs applies to the engine's numbers too: an engine's instantaneous
 	// rate is not an average, and the setting promises an average.
@@ -414,6 +445,7 @@ function engineReadout(): string {
 			: "NOT polling the engine (turn speedSource on / check engineUrl)",
 	);
 	if (v.state) parts.push(`engine says: ${v.state}`);
+	parts.push(`prefill speed from: ${v.ppBasis}`);
 	// A draw that had to fall back is the one case where the bar is not telling the
 	// whole story; say why here rather than leaving it to guesswork.
 	if (lastFrameError !== undefined) parts.push(`last full frame failed: ${lastFrameError}`);
@@ -424,7 +456,7 @@ function engineReadout(): string {
 	if (v.busy) {
 		const basis =
 			settings.tgWindowMs >= 250
-				? `TG ${v.liveTg.toFixed(1)} PP ${v.livePp.toFixed(1)} t/s, averaged over ${(settings.tgWindowMs / 1000).toFixed(1)} s (instant ${v.liveTgRaw.toFixed(1)})`
+				? `TG ${v.liveTg.toFixed(1)} t/s averaged over ${(settings.tgWindowMs / 1000).toFixed(1)} s (instant ${v.liveTgRaw.toFixed(1)}), PP ${v.livePp.toFixed(1)} t/s`
 				: `TG ${v.liveTgRaw.toFixed(1)} PP ${v.livePpRaw.toFixed(1)} t/s, instant (tgWindowMs below 250 ms)`;
 		parts.push(`busy: ${basis}`);
 	} else {
