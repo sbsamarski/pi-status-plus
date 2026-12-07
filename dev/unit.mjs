@@ -458,11 +458,18 @@ console.log('warm session, lying counter:', JSON.stringify(warmLie));
 console.log('warm session, real read   :', JSON.stringify(realRead));
 console.log('cold load, climbing       :', JSON.stringify(coldEarly));
 console.log('cold load, at the end     :', JSON.stringify(coldFinal));
+// No percentage any more: the pair is followed by the time left, computed as
+// (total - done) / pp. realRead: (227300-90000)/103.4 = 1328 s = 22:08. coldEarly:
+// (227300-60000)/103.4 = 1618 s = 26:58.
+const smallRead = mod.buildSpeedSegment(rateFrame({ ppLive: true, prefillDone: 3000, prefillTotal: 5000 }));
+console.log('small read, no eta     :', JSON.stringify(smallRead));
 console.log('progress is shown only when it is honest OK:',
   warmLie === '\u26a1 [dim]TG 51.3 t/s \u26a1 PP 103 t/s'
-  && realRead.includes('PP 103 t/s, 90.0k/227.3k, 39.6%')
-  && coldEarly.includes('60.0k/227.3k, 26.4%')
-  && coldFinal === '\u26a1 [dim]TG 51.3 t/s \u26a1 PP 103 t/s');
+  && realRead.includes('PP 103 t/s, 90.0k/227.3k, 22:08 min')
+  && coldEarly.includes('60.0k/227.3k, 26:58 min')
+  && coldFinal === '\u26a1 [dim]TG 51.3 t/s \u26a1 PP 103 t/s'
+  // under 10k total tokens: the pair shows, the time-left does not, and no percent
+  && smallRead === '\u26a1 [dim]TG 51.3 t/s \u26a1 PP 103 t/s, 3.0k/5.0k');
 // After the read the speed stands alone. A slot keeps reporting the prompt size
 // it finished with, so any figure taken from it afterwards is the prompt against
 // itself - and an engine's per-request fresh-token count is not something the bar
@@ -477,7 +484,7 @@ const plain = mod.buildSpeedSegment(speedData({}));
 const measuredPlain = mod.buildSpeedSegment(speedData({ source: 'measured', engineName: '' }));
 // Prefill: the engine is reading the prompt, so there is a PP and no TG yet.
 // A rate that was never measured stays off the bar: no "TG 0.0" placeholder.
-const prefill = mod.buildSpeedSegment(speedData({ tg: 0, pp: 382.4, ttft: 0, statsTokens: 0, statsSeconds: 0, streaming: true, ppLive: true }));
+const prefill = mod.buildSpeedSegment(speedData({ tg: 0, pp: 382.4, ttft: 0, statsTokens: 0, statsSeconds: 0, streaming: true, ppLive: true, prefillDone: 0, prefillTotal: 0 }));
 console.log('speed (marker on):', JSON.stringify(withMarker));
 console.log('speed (default):', JSON.stringify(plain));
 console.log('speed (prefill):', JSON.stringify(prefill));

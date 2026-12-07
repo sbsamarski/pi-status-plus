@@ -356,7 +356,10 @@ const llamaLine = clean(footerActive(200).join(" | "));
 console.log("  llama.cpp slot shape:", llamaLine);
 console.log(
 	"  llama.cpp progress is read too:",
-	/60\.2k\/200\.4k, 30\.0%/.test(llamaLine) ? "PASS" : `FAIL: ${llamaLine}`,
+	// no percentage any more; the pair is followed by the time left (200.4k total >= 10k)
+	/60\.2k\/200\.4k, (\d+:\d\d min|\d+ sec)/.test(llamaLine) && !/30\.0%/.test(llamaLine)
+		? "PASS"
+		: `FAIL: ${llamaLine}`,
 );
 // The same server, but with /metrics disabled (501) and counters that advance: the
 // rate has to come from the slot counters alone. This is llama.cpp's normal setup.
@@ -387,7 +390,9 @@ await new Promise((resolve) => setTimeout(resolve, 700));
 const ppLine = clean(prefillRaw);
 console.log(
 	"  read progress rides with PP, context stays pi's:",
-	/PP [\d.]+ t\/s, 900\/1\.2k, 75\.0%/.test(ppLine) && /70\.3k\/92\.2k, 76\.3%/.test(ppLine)
+	// PP pair with no percentage; 1.2k total is under the 10k floor so no time-left either.
+	// The context item keeps its own percentage - that is the conversation, not the read.
+	/PP [\d.]+ t\/s, 900\/1\.2k/.test(ppLine) && !/75\.0%/.test(ppLine) && /70\.3k\/92\.2k, 76\.3%/.test(ppLine)
 		? "PASS"
 		: `FAIL: ${ppLine}`,
 );

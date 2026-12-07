@@ -70,6 +70,23 @@ function speedTextInt(value: number): string {
 	return value > 0 ? Math.round(value).toString() : "—";
 }
 
+/**
+ * A remaining-time estimate: "2:34 min" once it reaches a minute, "34 sec" below
+ * that. Used for the prefill's time-left figure, where a read of a large prompt can
+ * run for minutes and the useful number is how long is left rather than a percent.
+ */
+function formatDuration(seconds: number): string {
+	const total = Math.max(0, Math.round(seconds));
+	if (total < 60) return `${total} sec`;
+	const minutes = Math.floor(total / 60);
+	const rest = total % 60;
+	return `${minutes}:${rest.toString().padStart(2, "0")} min`;
+}
+
+/** Below this many total prefill tokens the read is over in seconds and the time-left
+ *  figure is noise, so no estimate is shown. */
+const PREFILL_ETA_MIN_TOKENS = 10000;
+
 /** The marker in front of each speed. Exported so the line builder can tell a
  *  segment that already starts with an icon from one that does not. */
 export const BOLT = "⚡";
@@ -204,9 +221,14 @@ export function buildSpeedSegment(data: FooterFrameData): string {
 		if (s.showPpTokens && speed.ppLive === true && progressIsHonest(speed, done, data.stats)) {
 			// How far the engine has got through the prompt, in the shape of the
 			// context figure on the same line. Only while the read runs, and only when
-			// the counter is really counting - see progressIsHonest.
-			const pct = (done / speed.prefillTotal) * 100;
-			text += `, ${formatTokensCtx(done)}/${formatTokensCtx(speed.prefillTotal)}, ${pct.toFixed(1)}%`;
+			// the counter is really counting - see progressIsHonest. No percentage:
+			// for a read this size the useful companion is the time left, not a fraction.
+			text += `, ${formatTokensCtx(done)}/${formatTokensCtx(speed.prefillTotal)}`;
+			// Time left = tokens still to read / the rate the engine is reading them at.
+			// It refines as the read goes on. Only for a read big enough to take minutes.
+			if (speed.prefillTotal >= PREFILL_ETA_MIN_TOKENS && speed.pp > 0) {
+				text += `, ${formatDuration((speed.prefillTotal - done) / speed.pp)}`;
+			}
 		}
 		rates.push(mark + paint(text, speed.ppLive === true));
 	}

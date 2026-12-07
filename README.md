@@ -38,7 +38,7 @@ One command drives everything: `/status-plus`. Every choice is saved and remembe
 The default layout, **two-line-a**:
 
 ```
-↑1.2M, ↓192k, R43.0M, CH98.5% • 213.0k/1.0M, 20.3%, auto • ⚡ TG 32.4 t/s ⚡ PP 86 t/s, 180.0k/213.0k, 84.5% • 120 tok in 4 s • TTFT 3.50 s • Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf • xhigh
+↑1.2M, ↓192k, R43.0M, CH98.5% • 213.0k/1.0M, 20.3%, auto • ⚡ TG 32.4 t/s ⚡ PP 86 t/s, 180.0k/213.0k, 6:23 min • 120 tok in 4 s • TTFT 3.50 s • Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf • xhigh
 D:\Projects\demo-agent • 🔌 MCP: 4 servers enabled (5 disabled)
 ```
 
@@ -58,7 +58,7 @@ Line by line, here is what you are looking at.
 - `TG 32.4 t/s` — token generation speed, while the engine writes (and for as long as the engine is the one working: an autocompaction, a session summary, another client on the same server)
 - `PP 85.7 t/s` — prefill (prompt processing) speed, shown while the prompt is being read — the moment there is a PP and no TG yet, only the PP is shown
 - `PP 86 t/s` — the prefill rate as a whole number. It is a bulk read rate that moves by several tokens per second, so a decimal place would only be noise; the decode rate keeps its decimal because there it is news.
-- `PP …, 180.0k/213.0k, 84.5%` — **only while the prompt is being read**: tokens read so far, the total prompt, and the percentage, in the same shape as the context figure on the line. From the engine's own counters (basalt and strata report `prefill_done` of `prompt_tokens` on `/slots`), not an estimate. On a cold 100k+ prompt this is the only moving number for a minute or more.
+- `PP …, 180.0k/213.0k, 6:23 min` — **only while the prompt is being read**: the tokens read so far and the total prompt, in the same shape as the context figure on the line, followed by the **time left** — the tokens still to read divided by the rate the engine is reading them at, written `6:23 min` once it reaches a minute and `34 sec` below that. From the engine's own counters (basalt and strata report `prefill_done` of `prompt_tokens` on `/slots`), not an estimate. There is no percentage: for a read this size the useful companion is how long is left, not a fraction. The time figure appears only once the total reaches 10k tokens, because below that the read is over in seconds and an estimate is noise. On a cold 100k+ prompt this is the only moving number for a minute or more.
 - after the read, `PP 86 t/s` alone. No token figure follows it: a slot keeps reporting the prompt size it finished with, so anything taken from it afterwards is the prompt against itself, and a finished prefill's real news is its average rate — which is exactly what stays, in grey.
 - `⚡` before each speed — the two rates are separate instruments, so each carries its own marker instead of sharing one bullet. Optional with `showIcon`.
 - `showPpTokens` switches the prompt progress off altogether; when the engine reports no counter (llama.cpp today) it is absent and the speed still shows.
@@ -71,10 +71,10 @@ Line by line, here is what you are looking at.
 
 ```
 ⚡ TG 31.7 t/s, 6.2k tok        a compaction summary, another client: how much is written
-⚡ PP 412 t/s, 60.2k/200.4k, 30.0%   and a read always shows the pair, because a read knows its total
+⚡ PP 412 t/s, 60.2k/200.4k, 5:40 min   and a read always shows the pair and its time left
 ```
 
-The count has no total beside it on purpose. A prefill always knows how many tokens it has to load, so `PP` gets `read/total, %`. A generation can stop at any moment, so the only total the engine can offer is the `max_tokens` the request happened to be given — a limit, not progress, and a number that would mean something different on every request. It appears only while that foreign answer is actually being written: during pi's own message the `112 tok in 2 s` pair already says it, and a grey kept rate carries no count at all. `showTgTokens` switches it off.
+The count has no total beside it on purpose. A prefill always knows how many tokens it has to load, so `PP` gets `read/total, time-left`. A generation can stop at any moment, so the only total the engine can offer is the `max_tokens` the request happened to be given — a limit, not progress, and a number that would mean something different on every request. It appears only while that foreign answer is actually being written: during pi's own message the `112 tok in 2 s` pair already says it, and a grey kept rate carries no count at all. `showTgTokens` switches it off.
 
 **No bullet in front of the bolts.** Each speed already leads with an icon, so the bar puts a plain space between the context figure and the first speed — an icon and a bullet in front of the same word is one separator too many. Turn `showIcon` off and the bullet comes back, because then something has to divide the two groups.
 

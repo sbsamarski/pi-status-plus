@@ -499,7 +499,11 @@ export class EngineProbe {
 		let weights = 0;
 		for (let i = 0; i < series.length; i++) {
 			const endT = i + 1 < series.length ? series[i + 1]!.t : Math.max(now, last.t);
-			const weight = endT - inWindow[i]!.t;
+			// The weight of a sample is how long its rate covers: from this sample to the
+			// next (or to now for the last). It must be measured against `series`, not
+			// `inWindow` - after the quiet-lead trim the two are different arrays, and
+			// indexing inWindow here pairs each rate with an older sample's timestamp.
+			const weight = endT - series[i]!.t;
 			const value = kind === "tg" ? series[i]!.tg : series[i]!.pp;
 			// Zero readings are the prefill phase for TG (and vice versa): they
 			// belong to a different number, so they must not dilute this average.
